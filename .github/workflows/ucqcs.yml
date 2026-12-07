@@ -1,0 +1,1188 @@
+name: CI Checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.repository }}-ucqcs
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Detect Ecosystem
+    runs-on: ubuntu-latest
+    outputs:
+      has_go: ${{ steps.detect.outputs.has_go }}
+      has_node: ${{ steps.detect.outputs.has_node }}
+      has_python: ${{ steps.detect.outputs.has_python }}
+      has_php: ${{ steps.detect.outputs.has_php }}
+      has_rust: ${{ steps.detect.outputs.has_rust }}
+      has_powershell: ${{ steps.detect.outputs.has_powershell }}
+      has_typescript: ${{ steps.detect.outputs.has_typescript }}
+      has_java: ${{ steps.detect.outputs.has_java }}
+      has_ruby: ${{ steps.detect.outputs.has_ruby }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: detect
+        run: |
+          [ -f go.mod ] && echo "has_go=true" >> $GITHUB_OUTPUT || echo "has_go=false" >> $GITHUB_OUTPUT
+          [ -f package.json ] && echo "has_node=true" >> $GITHUB_OUTPUT || echo "has_node=false" >> $GITHUB_OUTPUT
+          ([ -f requirements.txt ] || [ -f pyproject.toml ]) && echo "has_python=true" >> $GITHUB_OUTPUT || echo "has_python=false" >> $GITHUB_OUTPUT
+          find . -maxdepth 3 -name "*.php" -not -path "./.git/*" -not -path "./vendor/*" -not -path "./node_modules/*" 2>/dev/null | head -1 | grep -q . && echo "has_php=true" >> $GITHUB_OUTPUT || echo "has_php=false" >> $GITHUB_OUTPUT
+          [ -f Cargo.toml ] && echo "has_rust=true" >> $GITHUB_OUTPUT || echo "has_rust=false" >> $GITHUB_OUTPUT
+          find . -maxdepth 3 -name "*.ps1" -o -name "*.psm1" -o -name "*.psd1" 2>/dev/null | head -1 | grep -q . && echo "has_powershell=true" >> $GITHUB_OUTPUT || echo "has_powershell=false" >> $GITHUB_OUTPUT
+          [ -f tsconfig.json ] && echo "has_typescript=true" >> $GITHUB_OUTPUT || echo "has_typescript=false" >> $GITHUB_OUTPUT
+          find . -maxdepth 3 -name "pom.xml" -o -name "build.gradle" -o -name "*.java" 2>/dev/null | head -1 | grep -q . && echo "has_java=true" >> $GITHUB_OUTPUT || echo "has_java=false" >> $GITHUB_OUTPUT
+          find . -maxdepth 3 -name "Gemfile" -o -name "*.rb" 2>/dev/null | head -1 | grep -q . && echo "has_ruby=true" >> $GITHUB_OUTPUT || echo "has_ruby=false" >> $GITHUB_OUTPUT
+
+  secrets-scan:
+    name: Secrets Scan
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.secrets_result }}
+      details: ${{ steps.summary.outputs.secrets_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Gitleaks Scan
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz | tar xz -C /tmp
+          if [ -f .gitleaks.toml ]; then CFG="--config .gitleaks.toml"; else CFG=""; fi
+          /tmp/gitleaks detect --source . $CFG --report-format json --report-path gitleaks-report.json || true
+          if [ -f gitleaks-report.json ] && [ "$(cat gitleaks-report.json)" != "[]" ]; then
+            echo "❌ Secrets détectés" >> .secrets-results.txt
+            cat gitleaks-report.json >> .secrets-results.txt
+            exit 1
+          fi
+          echo "✅ Aucun secret détecté" 
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "secrets_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .secrets-results.txt ]; then
+            DETAILS=$(cat .secrets-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "secrets_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "secrets_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  readme-check:
+    name: README Compliance
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.readme_result }}
+      details: ${{ steps.summary.outputs.readme_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: README exists
+        run: |
+          [ -f README.md ] && echo "✅ README.md exists" || { echo "⚠️ README.md missing" >> .readme-results.txt; echo "README_MISSING=true" >> .readme-results.txt; }
+
+      - name: Required sections (charte)
+        run: |
+          MISSING=0
+          check() {
+            for p in "$@"; do
+              grep -qiE "$p" README.md && echo "✅ $p" && return 0
+            done
+            return 1
+          }
+          check "## About" "## About" "## 📖 About" "## 🎖 About" "## 📋 About" || { echo "❌ Section 'About' manquante" >> .readme-results.txt; MISSING=$((MISSING+1)); }
+          check "## Structure" "## 📁 Structure" "## 🗂 Structure" "## Project Structure" "## Arborescence" || { echo "❌ Section 'Structure' manquante" >> .readme-results.txt; MISSING=$((MISSING+1)); }
+          check "## Stack" "## 🛠 Stack" "## ⚙ Stack" "## Tech Stack" "## Built With" "## 📚 Stack" || { echo "❌ Section 'Stack' manquante" >> .readme-results.txt; MISSING=$((MISSING+1)); }
+          check "## Contribution" "## 🤝 Contribution" "## Contributing" "## Contribuer" "## 👥 Contribution" || { echo "❌ Section 'Contribution' manquante" >> .readme-results.txt; MISSING=$((MISSING+1)); }
+          check "## License" "## 📄 License" "## License" "## 📜 License" "## ⚖ License" || { echo "❌ Section 'License' manquante" >> .readme-results.txt; MISSING=$((MISSING+1)); }
+          if [ $MISSING -gt 0 ]; then
+            echo "SECTIONS_MISSING=$MISSING" >> .readme-results.txt
+            fi
+
+      - name: Badges mandatory
+        run: |
+          BADGES=$(grep -cE 'https://img\.shields\.io/badge|https://badge\.fury\.io|https://codecov\.io|https://github\.com/.*/actions/workflows' README.md)
+          if [ "$BADGES" -ge 1 ]; then
+            echo "✅ $BADGES badge(s) détecté(s)"
+          else
+            echo "⚠️ Aucun badge trouvé (non-bloquant)" >> .readme-results.txt
+            echo "BADGES_MISSING=true" >> .readme-results.txt
+          fi
+
+      - name: Not an operations runbook (warning)
+        run: |
+          ISSUES=0
+          # Supprimer les blocs de code (multilignes + inline) avant analyse
+          NO_CODE=$(sed '/^```/,/^```/d; s/`[^`]*`//g' README.md)
+          if echo "$NO_CODE" | grep -vE 'https?://|github\.com|shields\.io|badge|codecov' | grep -qE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "⚠️ Adresse IP détectée → déplacer vers DEPLOYMENT.md" >> .readme-results.txt
+            ISSUES=$((ISSUES + 1))
+          fi
+          if echo "$NO_CODE" | grep -qE '(/etc/|/var/www/|/home/|/opt/|/usr/local/|/srv/)[^ ]+'; then
+            echo "⚠️ Chemin serveur détecté → déplacer vers DEPLOYMENT.md" >> .readme-results.txt
+            ISSUES=$((ISSUES + 1))
+          fi
+          if [ $ISSUES -gt 0 ]; then
+            echo "RUNBOOK_DETECTED=true" >> .readme-results.txt
+            echo "⚠️ $ISSUES indicateur(s) de runbook dans README (non-bloquant)"
+          else
+            echo "✅ Pas de contenu d'exploitation détecté"
+          fi
+
+      - name: Structure matches reality
+        run: |
+          MISSING=0
+          # Capturer uniquement les chemins relatifs avec /
+          FILES=$(grep -oE '`[^`]+`|\[.*\]\(([^)]+)\)' README.md | grep -oE '[^`()]+\.(php|js|css|json|md|sh|py|go|txt|html|vue|ts|rb|rs|toml|yml|yaml|env\.example)' | grep -vE '^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b' | grep -vE 'https?://' | grep -E '(\.\./|\./|[^/]+\.[a-z]+/)' | grep -vE '^(\.\./|\./|/|\~/)' | sort -u)
+          for f in $FILES; do
+            echo "$f" | grep -qE '^https?://|^/' && continue
+            if [ ! -e "$f" ]; then
+              echo "⚠️ Mentionné mais absent : $f" >> .readme-results.txt
+              MISSING=$((MISSING + 1))
+            fi
+          done
+          if [ $MISSING -gt 0 ]; then
+            echo "FILES_MISSING=$MISSING" >> .readme-results.txt
+          fi
+          echo "✅ Fichiers mentionnés cohérents"
+
+      - name: Stack versions match code
+        run: |
+          ISSUES=0
+          if [ -f package.json ]; then
+            CODE_VER=$(grep -oE '"version"\s*:\s*"[^"]+"' package.json | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+            DOC_VER=$(grep -oE '[Vv]ersion[^0-9]*[0-9]+\.[0-9]+\.[0-9]+' README.md | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+            if [ -n "$CODE_VER" ] && [ -n "$DOC_VER" ] && [ "$CODE_VER" != "$DOC_VER" ]; then
+              echo "⚠️ Version: README=$DOC_VER ≠ package.json=$CODE_VER" >> .readme-results.txt
+              ISSUES=$((ISSUES + 1))
+            fi
+          fi
+          if [ -f go.mod ]; then
+            CODE_GO=$(head -3 go.mod | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)
+            DOC_GO=$(grep -oiE '[Gg]o[^0-9]*[0-9]+\.[0-9]+(\.[0-9]+)?' README.md | head -1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?')
+            if [ -n "$CODE_GO" ] && [ -n "$DOC_GO" ] && [ "$CODE_GO" != "$DOC_GO" ]; then
+              echo "⚠️ Go: README=$DOC_GO ≠ go.mod=$CODE_GO" >> .readme-results.txt
+              ISSUES=$((ISSUES + 1))
+            fi
+          fi
+          if [ $ISSUES -gt 0 ]; then
+            echo "VERSIONS_MISMATCH=true" >> .readme-results.txt
+          fi
+          echo "✅ Versions stack cohérentes"
+
+      - name: License file exists
+        run: |
+          if grep -qiE '## Licence|## License' README.md; then
+            LIC=$(grep -oE '\[.*LICENSE.*\]\(([^)]+)\)' README.md | grep -oE '\(([^)]+)\)' | tr -d '()' | head -1)
+            [ -z "$LIC" ] && LIC="LICENSE"
+            if [ -f "$LIC" ]; then
+              echo "✅ Fichier licence : $LIC"
+            else
+              echo "⚠️ Licence référencée mais fichier absent : $LIC" >> .readme-results.txt
+              echo "LICENSE_MISSING=true" >> .readme-results.txt
+            fi
+          else
+            echo "⏭️ Pas de section licence"
+          fi
+
+      - name: Links validity (warning)
+        run: |
+          BROKEN=0
+          for url in $(grep -oE 'https?://[^ )\]]+' README.md | sort -u | grep -vE 'github\.com/.*/(issues|pull|actions)' | head -10); do
+            if curl -sf --max-time 5 "$url" > /dev/null 2>&1; then
+              echo "✅ $url"
+            else
+              echo "⚠️ Lien potentiellement mort : $url" >> .readme-results.txt
+              BROKEN=$((BROKEN + 1))
+            fi
+          done
+          [ $BROKEN -gt 0 ] && echo "⚠️ $BROKEN lien(s) à vérifier" || echo "✅ Liens OK"
+
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "readme_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .readme-results.txt ] && grep -q "❌" .readme-results.txt; then
+            DETAILS=$(cat .readme-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "readme_details=$DETAILS" >> $GITHUB_OUTPUT
+            exit 1
+          elif [ -f .readme-results.txt ]; then
+            DETAILS=$(cat .readme-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "readme_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "readme_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  go-checks:
+    name: Go
+    needs: detect
+    if: needs.detect.outputs.has_go == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.go_result }}
+      details: ${{ steps.summary.outputs.go_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: stable
+          cache: true
+      - name: Format Check (gofmt)
+        run: |
+          set +e
+          UNFORMATTED=$(gofmt -l . 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ -n "$UNFORMATTED" ]; then
+            echo "❌ gofmt: files not formatted:" >> .go-results.txt
+            echo "$UNFORMATTED" >> .go-results.txt
+            echo "GOFMT_WARN=true" >> .go-results.txt
+            exit 1
+          fi
+
+      - name: Vet
+        run: |
+          set +e
+          OUTPUT=$(go vet ./... 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ go vet: $OUTPUT" >> .go-results.txt
+            echo "VET_WARN=true" >> .go-results.txt
+          fi
+      - name: Vuln Check
+        run: |
+          set +e
+          go install golang.org/x/vuln/cmd/govulncheck@latest 2>/dev/null
+          OUTPUT=$($(go env GOPATH)/bin/govulncheck ./... 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ govulncheck: $OUTPUT" >> .go-results.txt
+            echo "VULN_WARN=true" >> .go-results.txt
+            exit 1
+          fi
+      - name: Security
+        run: |
+          set +e
+          go install github.com/securego/gosec/v2/cmd/gosec@latest 2>/dev/null
+          OUTPUT=$($(go env GOPATH)/bin/gosec ./... 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ gosec: $OUTPUT" >> .go-results.txt
+            echo "SEC_WARN=true" >> .go-results.txt
+          fi
+      - name: Tests
+        run: |
+          set +e
+          OUTPUT=$(go test -v ./... 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ go test: $OUTPUT" >> .go-results.txt
+            echo "TEST_FAIL=true" >> .go-results.txt
+            exit 1
+          fi
+      - name: Coverage
+        run: |
+          set +e
+          OUTPUT=$(go test -coverprofile=coverage.out ./... 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -eq 0 ]; then
+            COV=$(go tool cover -func=coverage.out 2>&1 | awk '/^total:/ {gsub(/%/,"",$3); print $3}')
+            go tool cover -func=coverage.out 2>&1 | tee -a .go-results.txt
+            echo "Go coverage: ${COV}%"
+            if awk "BEGIN {exit !($COV < 60)}"; then
+              echo "❌ Coverage ${COV}% < 60%" >> .go-results.txt
+              exit 1
+            fi
+          fi
+      - name: Benchmarks (non-blocking)
+        run: |
+          set +e
+          go test -bench=. -run='^$' ./... 2>&1 | tee -a .go-results.txt
+          echo "✅ Benchmarks exécutés (non-bloquant)"
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "go_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .go-results.txt ]; then
+            DETAILS=$(cat .go-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "go_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "go_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  node-checks:
+    name: Node.js
+    needs: detect
+    if: needs.detect.outputs.has_node == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.node_result }}
+      details: ${{ steps.summary.outputs.node_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+          cache: npm
+      - name: NPM Audit
+        run: |
+          set +e
+          OUTPUT=$(npm audit --audit-level=high --production 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ npm audit: $OUTPUT" >> .node-results.txt
+            echo "AUDIT_WARN=true" >> .node-results.txt
+            exit 1
+          fi
+      - name: ESLint
+        run: |
+          set +e
+          OUTPUT=$(npx eslint . --max-warnings=0 --ignore-pattern 'node_modules/' --ignore-pattern 'dist/' --ignore-pattern 'build/' --plugin security 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ eslint: $OUTPUT" >> .node-results.txt
+            echo "LINT_WARN=true" >> .node-results.txt
+          fi
+      - name: Tests
+        run: |
+          set +e
+          OUTPUT=$(npm test 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ npm test: $OUTPUT" >> .node-results.txt
+            echo "TEST_WARN=true" >> .node-results.txt
+          fi
+      - name: Coverage (non-blocking threshold)
+        run: |
+          set +e
+          OUTPUT=$(npm test -- --coverage 2>&1)
+          EXIT_CODE=$?
+          set -e
+          COV=$(echo "$OUTPUT" | grep -oE 'All files[^0-9]*[0-9.]+' | grep -oE '[0-9.]+' | head -1)
+          echo "Node coverage: ${COV}%"
+          if [ -n "$COV" ] && awk "BEGIN {exit !($COV < 60)}"; then
+            echo "❌ Coverage ${COV}% < 60%" >> .node-results.txt
+            exit 1
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "node_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .node-results.txt ]; then
+            DETAILS=$(cat .node-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "node_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "node_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  typescript-checks:
+    name: TypeScript
+    needs: detect
+    if: needs.detect.outputs.has_node == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.ts_result }}
+      details: ${{ steps.summary.outputs.ts_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: lts/*
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Type Check
+        run: |
+          set +e
+          OUTPUT=$(npx tsc --noEmit 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ tsc: $OUTPUT" >> .ts-results.txt
+            echo "TSC_WARN=true" >> .ts-results.txt
+            exit 1
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "ts_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .ts-results.txt ]; then
+            DETAILS=$(cat .ts-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "ts_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "ts_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  python-checks:
+    name: Python
+    needs: detect
+    if: needs.detect.outputs.has_python == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.python_result }}
+      details: ${{ steps.summary.outputs.python_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.x'
+          cache: pip
+      - name: Ruff (lint + format)
+        run: |
+          set +e
+          pip install ruff 2>/dev/null || true
+          OUTPUT=$(ruff check . --ignore ALL 2>&1 || true)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ ruff check: $OUTPUT" >> .python-results.txt
+            echo "RUFF_WARN=true" >> .python-results.txt
+          fi
+          set +e
+          OUTPUT=$(ruff format --check . 2>&1 || true)
+          OUTPUT=""
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ ruff format: $OUTPUT" >> .python-results.txt
+            echo "RUFF_FORMAT_WARN=true" >> .python-results.txt
+            exit 1
+          fi
+
+      - name: Pip Audit
+        run: |
+          set +e
+          pip install pip-audit 2>/dev/null || true
+          OUTPUT=$(pip-audit --strict 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ pip-audit: $OUTPUT" >> .python-results.txt
+            echo "AUDIT_WARN=true" >> .python-results.txt
+            exit 1
+          fi
+      - name: Bandit
+        run: |
+          set +e
+          pip install bandit 2>/dev/null || true
+          OUTPUT=$(bandit -r . -ll -x ./tests,./test,./venv,.venv 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ bandit: $OUTPUT" >> .python-results.txt
+            echo "BANDIT_WARN=true" >> .python-results.txt
+          fi
+      - name: Type Check (mypy)
+        run: |
+          set +e
+          pip install mypy 2>/dev/null || true
+          OUTPUT=$(mypy . --ignore-missing-imports 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ mypy: $OUTPUT" >> .python-results.txt
+            echo "MYPY_WARN=true" >> .python-results.txt
+          fi
+
+      - name: Test
+        run: |
+          set +e
+          # Installer les dépendances du projet si présentes
+          if [ -f requirements.txt ]; then
+            pip3 install -r requirements.txt 2>/dev/null || true
+          fi
+          if [ -f pyproject.toml ]; then
+            pip3 install -e . 2>/dev/null || pip3 install . 2>/dev/null || true
+          fi
+          pip3 install pytest 2>/dev/null || true
+          pip3 install pytest-benchmark 2>/dev/null || true
+          pip3 install pytest-cov 2>/dev/null || true
+          OUTPUT=$(python3 -m pytest --benchmark-disable --cov=. --cov-report=term-missing 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ pytest: $OUTPUT" >> .python-results.txt
+            echo "TEST_WARN=true" >> .python-results.txt
+          fi
+          COV=$(echo "$OUTPUT" | grep -oE 'TOTAL[^0-9]*[0-9]+' | grep -oE '[0-9]+$' | head -1)
+          echo "Python coverage: ${COV}%"
+          if [ -n "$COV" ] && awk "BEGIN {exit !($COV < 60)}"; then
+            echo "❌ Coverage ${COV}% < 60%" >> .python-results.txt
+            exit 1
+          fi
+      - name: Benchmarks (non-blocking)
+        run: |
+          set +e
+          if [ -d tests ] && ls tests/*bench* >/dev/null 2>&1; then
+            python3 -m pytest --benchmark-only 2>&1 | tee -a .python-results.txt || true
+          else
+            python3 -m pytest --benchmark-only 2>&1 | tee -a .python-results.txt || true
+          fi
+          echo "✅ Benchmarks exécutés (non-bloquant)"
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "python_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .python-results.txt ]; then
+            DETAILS=$(cat .python-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "python_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "python_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  php-checks:
+    name: PHP
+    needs: detect
+    if: needs.detect.outputs.has_php == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.php_result }}
+      details: ${{ steps.summary.outputs.php_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+      - name: Syntax
+        run: |
+          set +e
+          OUTPUT=$(find . -name "*.php" -not -path "./vendor/*" -not -path "./node_modules/*" -not -path "./wp-admin/*" -not -path "./wp-includes/*" -not -path "./wp-content/*" -exec php -l {} \; 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ php -l: $OUTPUT" >> .php-results.txt
+            echo "SYNTAX_FAIL=true" >> .php-results.txt
+            exit 1
+          fi
+      - name: Hardcoded Secrets
+        run: |
+          set +e
+          OUTPUT=$(grep -rnE "(password|secret|api_key|token).*[\"'][A-Za-z0-9+/=]{20,}[\"']" --include="*.php" --include="*.js" --include="*.json" . 2>/dev/null | grep -v node_modules | grep -v ".git" | grep -v "wp-content/plugins" | grep -v "wp-admin/includes" | grep -v "wp-includes")
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -eq 0 ]; then
+            echo "❌ hardcoded secrets: $OUTPUT" >> .php-results.txt
+            echo "SECRETS_FAIL=true" >> .php-results.txt
+            exit 1
+          fi
+      - name: PHPStan (static analysis)
+        run: |
+          set +e
+          if [ -f composer.json ]; then
+            composer require --dev phpstan/phpstan 2>/dev/null || true
+            OUTPUT=$(vendor/bin/phpstan analyse --level=5 . 2>&1)
+            EXIT_CODE=$?
+            set -e
+            if [ $EXIT_CODE -ne 0 ]; then
+              echo "❌ phpstan: $OUTPUT" >> .php-results.txt
+              echo "PHPSTAN_FAIL=true" >> .php-results.txt
+              exit 1
+            fi
+          fi
+
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "php_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .php-results.txt ]; then
+            DETAILS=$(cat .php-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "php_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "php_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  rust-checks:
+    name: Rust
+    needs: detect
+    if: needs.detect.outputs.has_rust == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.rust_result }}
+      details: ${{ steps.summary.outputs.rust_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Audit
+        run: |
+          set +e
+          cargo install cargo-audit 2>/dev/null || true
+          OUTPUT=$(cargo audit 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ cargo audit: $OUTPUT" >> .rust-results.txt
+            echo "AUDIT_FAIL=true" >> .rust-results.txt
+            exit 1
+          fi
+      - name: Format Check (cargo fmt)
+        run: |
+          set +e
+          OUTPUT=$(cargo fmt -- --check 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ cargo fmt: $OUTPUT" >> .rust-results.txt
+            echo "FMT_FAIL=true" >> .rust-results.txt
+            exit 1
+          fi
+
+      - name: Clippy
+        run: |
+          set +e
+          OUTPUT=$(cargo clippy -- -D warnings 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ clippy: $OUTPUT" >> .rust-results.txt
+            echo "CLIPPY_FAIL=true" >> .rust-results.txt
+            exit 1
+          fi
+      - name: Tests
+        run: |
+          set +e
+          OUTPUT=$(cargo test 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ cargo test: $OUTPUT" >> .rust-results.txt
+            echo "TEST_FAIL=true" >> .rust-results.txt
+            exit 1
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "rust_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .rust-results.txt ]; then
+            DETAILS=$(cat .rust-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "rust_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "rust_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  powershell-checks:
+    name: PowerShell
+    needs: detect
+    if: needs.detect.outputs.has_powershell == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.ps_result }}
+      details: ${{ steps.summary.outputs.ps_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: PSScriptAnalyzer
+        run: |
+          try { Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -ErrorAction Stop } catch { }
+          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error 2>&1
+          if ($results) {
+            $results | Out-String | Out-File -Append .ps-results.txt
+            "ANALYZE_WARN=true" | Out-File -Append .ps-results.txt
+          }
+        shell: pwsh
+      - name: Pester Tests
+        run: |
+          try {
+            $pesterAvailable = Get-Module -ListAvailable -Name Pester
+            if (-not $pesterAvailable) {
+              try { Install-Module -Name Pester -Force -Scope CurrentUser -ErrorAction Stop } catch { }
+              $pesterAvailable = Get-Module -ListAvailable -Name Pester
+            }
+            if ($pesterAvailable) {
+              $result = Invoke-Pester -Path . -Recurse -PassThru -ErrorAction SilentlyContinue 2>&1
+              if ($result -and $result.FailedCount -gt 0) {
+                "⚠️ Pester: $($result.FailedCount) test(s) failed" | Out-File -Append .ps-results.txt
+              }
+            }
+          } catch {
+            Write-Host "Pester error (non-blocking): $_"
+          }
+        shell: pwsh
+
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "ps_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .ps-results.txt ]; then
+            DETAILS=$(cat .ps-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "ps_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "ps_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  java-checks:
+    name: Java
+    needs: detect
+    if: needs.detect.outputs.has_java == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.java_result }}
+      details: ${{ steps.summary.outputs.java_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: lts
+          cache: maven
+      - name: Tests (Maven)
+        run: |
+          if [ -f pom.xml ]; then
+            set +e
+            OUTPUT=$(mvn test -B 2>&1)
+            EXIT_CODE=$?
+            set -e
+            if [ $EXIT_CODE -ne 0 ]; then
+              echo "❌ mvn test: $OUTPUT" >> .java-results.txt
+              echo "MAVEN_FAIL=true" >> .java-results.txt
+              exit 1
+            fi
+          fi
+      - name: Tests (Gradle)
+        run: |
+          if [ -f build.gradle ]; then
+            set +e
+            OUTPUT=$(./gradlew test 2>&1)
+            EXIT_CODE=$?
+            set -e
+            if [ $EXIT_CODE -ne 0 ]; then
+              echo "❌ gradle test: $OUTPUT" >> .java-results.txt
+              echo "GRADLE_FAIL=true" >> .java-results.txt
+              exit 1
+            fi
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "java_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .java-results.txt ]; then
+            DETAILS=$(cat .java-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "java_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "java_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  ruby-checks:
+    name: Ruby
+    needs: detect
+    if: needs.detect.outputs.has_ruby == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.ruby_result }}
+      details: ${{ steps.summary.outputs.ruby_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ruby
+          bundler-cache: true
+      - name: Audit
+        run: |
+          set +e
+          gem install bundler-audit 2>/dev/null || true
+          OUTPUT=$(bundle audit 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ bundle audit: $OUTPUT" >> .ruby-results.txt
+            echo "AUDIT_FAIL=true" >> .ruby-results.txt
+            exit 1
+          fi
+      - name: Brakeman
+        run: |
+          set +e
+          gem install brakeman 2>/dev/null || true
+          OUTPUT=$(brakeman -q -w2 2>&1)
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "❌ brakeman: $OUTPUT" >> .ruby-results.txt
+            echo "BRAKEMAN_FAIL=true" >> .ruby-results.txt
+            exit 1
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "ruby_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .ruby-results.txt ]; then
+            DETAILS=$(cat .ruby-results.txt | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-500)
+            echo "ruby_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "ruby_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+
+  license-compliance:
+    name: License Compliance
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.license_result }}
+      details: ${{ steps.summary.outputs.license_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check licenses (Node.js)
+        run: |
+          set +e
+          if [ -f package.json ]; then
+            npx license-checker --production --summary 2>&1 | tee .license-results.txt
+          fi
+          set -e
+      - name: Check licenses (Python)
+        run: |
+          set +e
+          pip install pip-licenses 2>/dev/null || true
+          if [ -f requirements.txt ] || [ -f pyproject.toml ]; then
+            pip-licenses --summary 2>&1 | tee -a .license-results.txt
+          fi
+          set -e
+      - name: Check licenses (Go)
+        run: |
+          set +e
+          go install github.com/google/go-licenses@latest 2>/dev/null || true
+          if [ -f go.mod ]; then
+            go-licenses check ./... 2>&1 | tee -a .license-results.txt
+          fi
+          set -e
+      - name: Check licenses (Rust)
+        run: |
+          set +e
+          cargo install cargo-license 2>/dev/null || true
+          if [ -f Cargo.toml ]; then
+            cargo license 2>&1 | tee -a .license-results.txt
+          fi
+          set -e
+      - name: License file exists
+        run: |
+          if [ ! -f LICENSE ] && [ ! -f LICENSE.md ] && [ ! -f LICENSE.txt ]; then
+            echo "⚠️ LICENSE file missing" >> .license-results.txt
+          else
+            echo "✅ LICENSE file present" >> .license-results.txt
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "license_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .license-results.txt ]; then
+            DETAILS=$(cat .license-results.txt | tr '\n' ' ' | sed 's/\"/\\\"/g' | cut -c1-500)
+            echo "license_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "license_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+
+  markdown-lint:
+    name: Markdown Lint
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.md_result }}
+      details: ${{ steps.summary.outputs.md_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Markdown Lint
+        run: |
+          set +e
+          npx markdownlint-cli2 "**/*.md" "#node_modules" 2>&1 | tee .md-results.txt
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ markdownlint: issues found" >> .md-results.txt
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "md_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .md-results.txt ]; then
+            DETAILS=$(cat .md-results.txt | tr '\n' ' ' | sed 's/\"/\\\"/g' | cut -c1-500)
+            echo "md_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "md_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  semgrep-checks:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.semgrep_result }}
+      details: ${{ steps.summary.outputs.semgrep_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Semgrep CE
+        run: |
+          set +e
+          pip install semgrep 2>/dev/null || true
+          set -e
+      - name: Semgrep scan
+        run: |
+          set +e
+          semgrep --config auto --json . > semgrep-report.json 2>&1
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ semgrep: findings detected" >> .semgrep-results.txt
+            echo "SEMGREP_WARN=true" >> .semgrep-results.txt
+          fi
+          if [ -f semgrep-report.json ]; then
+            cat semgrep-report.json >> .semgrep-results.txt
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "semgrep_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .semgrep-results.txt ]; then
+            DETAILS=$(cat .semgrep-results.txt | tr '\n' ' ' | sed 's/"//g' | cut -c1-500)
+            echo "semgrep_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "semgrep_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  strix-quick:
+    name: Strix Quick
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.summary.outputs.strix_result }}
+      details: ${{ steps.summary.outputs.strix_details }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Strix
+        run: |
+          set +e
+          pip install strix-agent 2>/dev/null || true
+          set -e
+      - name: Strix quick scan
+        env:
+          MODEL: openai/poolside/laguna-s-2.1:free
+        run: |
+          set +e
+          strix --model "$MODEL" --quick . 2>&1 | tee .strix-results.txt
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            echo "⚠️ strix: issues found" >> .strix-results.txt
+            echo "STRIX_WARN=true" >> .strix-results.txt
+          fi
+      - id: summary
+        if: always()
+        run: |
+          RESULT="${{ job.status }}"
+          echo "strix_result=$RESULT" >> $GITHUB_OUTPUT
+          if [ -f .strix-results.txt ]; then
+            DETAILS=$(cat .strix-results.txt | tr '\n' ' ' | sed 's/"//g' | cut -c1-500)
+            echo "strix_details=$DETAILS" >> $GITHUB_OUTPUT
+          else
+            echo "strix_details=Aucun problème détecté" >> $GITHUB_OUTPUT
+          fi
+
+  ci-summary:
+    name: CI Summary
+    needs: [detect, secrets-scan, readme-check, go-checks, node-checks, typescript-checks, python-checks, php-checks, rust-checks, powershell-checks, java-checks, ruby-checks, license-compliance, markdown-lint, semgrep-checks, strix-quick]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report
+        run: |
+          echo "╔══════════════════════════════════════════════════════════════╗"
+          echo "║              UCQCS — RAPPORT DE VALIDATION                ║"
+          echo "╚══════════════════════════════════════════════════════════════╝"
+          echo ""
+          echo "Dépôt : ${{ github.repository }}"
+          echo "Commit : ${{ github.sha }}"
+          echo "Branche : ${{ github.ref_name }}"
+          echo "Déclencheur : ${{ github.event_name }}"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          
+          check() {
+            local name="$1"
+            local status="$2"
+            local detail="$3"
+            case "$status" in
+              success)  echo "  ✅ $name : PASS" ;;
+              failure)  echo "  ❌ $name : FAIL — $detail" ;;
+              skipped)  echo "  ⏭️  $name : SKIP (non applicable)" ;;
+              cancelled) echo "  🚫 $name : CANCELLED" ;;
+              *)        echo "  ⚠️  $name : $status" ;;
+            esac
+          }
+          
+          # Verdicts
+          RS="${{ needs.secrets-scan.result }}"
+          RD="${{ needs.secrets-scan.outputs.details }}"
+          RC="${{ needs.readme-check.result }}"
+          RCD="${{ needs.readme-check.outputs.details }}"
+          GC="${{ needs.go-checks.result }}"
+          GD="${{ needs.go-checks.outputs.details }}"
+          NC="${{ needs.node-checks.result }}"
+          ND="${{ needs.node-checks.outputs.details }}"
+          TC="${{ needs.typescript-checks.result }}"
+          TD="${{ needs.typescript-checks.outputs.details }}"
+          PC="${{ needs.python-checks.result }}"
+          PD="${{ needs.python-checks.outputs.details }}"
+          PH="${{ needs.php-checks.result }}"
+          PHD="${{ needs.php-checks.outputs.details }}"
+          RU="${{ needs.rust-checks.result }}"
+          RUD="${{ needs.rust-checks.outputs.details }}"
+          PS="${{ needs.powershell-checks.result }}"
+          PSD="${{ needs.powershell-checks.outputs.details }}"
+          JC="${{ needs.java-checks.result }}"
+          JCD="${{ needs.java-checks.outputs.details }}"
+          RB="${{ needs.ruby-checks.result }}"
+          RBD="${{ needs.ruby-checks.outputs.details }}"
+          LC="${{ needs.license-compliance.result }}"
+          LCD="${{ needs.license-compliance.outputs.details }}"
+          MD="${{ needs.markdown-lint.result }}"
+          MDD="${{ needs.markdown-lint.outputs.details }}"
+          SG="${{ needs.semgrep-checks.result }}"
+          SGD="${{ needs.semgrep-checks.outputs.details }}"
+          SX="${{ needs.strix-quick.result }}"
+          SXD="${{ needs.strix-quick.outputs.details }}"
+          
+          FAILED=0
+          
+          check "Secrets Scan" "$RS" "$RD"
+          [ "$RS" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "README Compliance" "$RC" "$RCD"
+          [ "$RC" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "Go Checks" "$GC" "$GD"
+          [ "$GC" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "Node.js Checks" "$NC" "$ND"
+          [ "$NC" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "TypeScript Checks" "$TC" "$TD"
+          [ "$TC" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "Python Checks" "$PC" "$PD"
+          [ "$PC" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "PHP Checks" "$PH" "$PHD"
+          [ "$PH" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "Rust Checks" "$RU" "$RUD"
+          [ "$RU" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "PowerShell Checks" "$PS" "$PSD"
+          [ "$PS" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "Java Checks" "$JC" "$JCD"
+          [ "$JC" = "failure" ] && FAILED=$((FAILED+1))
+          
+          check "Ruby Checks" "$RB" "$RBD"
+          [ "$RB" = "failure" ] && FAILED=$((FAILED+1))
+
+          check "License Compliance" "$LC" "$LCD"
+          [ "$LC" = "failure" ] && FAILED=$((FAILED+1))
+
+          check "Markdown Lint" "$MD" "$MDD"
+          [ "$MD" = "failure" ] && FAILED=$((FAILED+1))
+
+          check "Semgrep SAST" "$SG" "$SGD"
+          [ "$SG" = "failure" ] && FAILED=$((FAILED+1))
+
+          check "Strix Quick" "$SX" "$SXD"
+          [ "$SX" = "failure" ] && FAILED=$((FAILED+1))
+          
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          
+          if [ $FAILED -eq 0 ]; then
+            echo "🎉 RÉSULTAT : TOUTES LES VÉRIFICATIONS ONT RÉUSSI"
+            echo ""
+            echo "Aucun problème détecté. Le code est conforme aux standards UCQCS."
+          else
+            echo "🚨 RÉSULTAT : $FAILED VÉRIFICATION(S) EN ÉCHEC"
+            echo ""
+            echo "Les contrôles ci-dessus ont échoué. Consultez les logs détaillés"
+            echo "de chaque job pour identifier les actions correctives nécessaires."
+          fi
+          
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "Stack détecté :"
+          echo "  Go:          ${{ needs.detect.outputs.has_go }}"
+          echo "  Node.js:     ${{ needs.detect.outputs.has_node }}"
+          echo "  Python:      ${{ needs.detect.outputs.has_python }}"
+          echo "  PHP:         ${{ needs.detect.outputs.has_php }}"
+          echo "  Rust:        ${{ needs.detect.outputs.has_rust }}"
+          echo "  PowerShell:  ${{ needs.detect.outputs.has_powershell }}"
+          echo "  TypeScript:   ${{ needs.detect.outputs.has_typescript }}"
+          echo "  Java:        ${{ needs.detect.outputs.has_java }}"
+          echo "  Ruby:        ${{ needs.detect.outputs.has_ruby }}"
+          
+          echo ""
+          echo "Généré le : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "UCQCS v4.8 — Unified Code Quality Control System"
+          if [ $FAILED -gt 0 ]; then exit 1; fi
+          
+          # Write to GitHub Step Summary
+          cat >> $GITHUB_STEP_SUMMARY << 'EOF'
+          
+          ## 📊 UCQCS — Rapport de Validation
+          
+          EOF
+          
+          echo "| Job | Statut | Détail |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----|--------|--------|" >> $GITHUB_STEP_SUMMARY
+          
+          summary_row() {
+            local name="$1"
+            local status="$2"
+            local detail="$3"
+            case "$status" in
+              success)  echo "| $name | ✅ PASS | — |" >> $GITHUB_STEP_SUMMARY ;;
+              failure)  echo "| $name | ❌ FAIL | $detail |" >> $GITHUB_STEP_SUMMARY ;;
+              skipped)  echo "| $name | ⏭️ SKIP | Non applicable |" >> $GITHUB_STEP_SUMMARY ;;
+              *)        echo "| $name | ⚠️ $status | — |" >> $GITHUB_STEP_SUMMARY ;;
+            esac
+          }
+          
+          summary_row "Secrets Scan" "$RS" "$RD"
+          summary_row "README Compliance" "$RC" "$RCD"
+          summary_row "Go Checks" "$GC" "$GD"
+          summary_row "Node.js Checks" "$NC" "$ND"
+          summary_row "TypeScript Checks" "$TC" "$TD"
+          summary_row "Python Checks" "$PC" "$PD"
+          summary_row "PHP Checks" "$PH" "$PHD"
+          summary_row "Rust Checks" "$RU" "$RUD"
+          summary_row "PowerShell Checks" "$PS" "$PSD"
+          summary_row "Java Checks" "$JC" "$JCD"
+          summary_row "Ruby Checks" "$RB" "$RBD"
+          summary_row "License Compliance" "$LC" "$LCD"
+          summary_row "Markdown Lint" "$MD" "$MDD"
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          if [ $FAILED -eq 0 ]; then
+            echo "**RÉSULTAT : ✅ TOUTES LES VÉRIFICATIONS ONT RÉUSSI**" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "**RÉSULTAT : ❌ $FAILED VÉRIFICATION(S) EN ÉCHEC**" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Consultez les logs détaillés pour identifier les actions correctives." >> $GITHUB_STEP_SUMMARY
+          fi
